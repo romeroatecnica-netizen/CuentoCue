@@ -46,6 +46,8 @@ const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   pitch: 1.05,
   ambientEnabled: false,
   ambientVolume: 0.25,
+  expressiveMode: true,
+  storyChimes: true,
 };
 
 function upsertMeta(attr: 'name' | 'property', key: string, content: string): void {

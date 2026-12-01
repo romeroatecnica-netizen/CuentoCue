@@ -104,6 +104,17 @@ export interface TranslationBundle {
     narratingStatus: string;
     readyStatus: string;
     pausedStatus: string;
+    expressiveModeLabel: string;
+    soundCuesLabel: string;
+    naturalVoiceLabel: string;
+    emotionCueLabels: {
+      title: string;
+      dialogue: string;
+      exclamation: string;
+      question: string;
+      calm: string;
+      narrative: string;
+    };
   };
   reader: {
     chapterPrefix: string;

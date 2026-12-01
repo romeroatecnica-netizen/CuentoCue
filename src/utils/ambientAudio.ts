@@ -82,6 +82,69 @@ export class AmbientLullabyEngine {
     }
   }
 
+  private ensureContext(): boolean {
+    if (typeof window === 'undefined') return false;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return false;
+
+    try {
+      if (!this.ctx) {
+        this.ctx = new AudioCtx();
+        this.masterGain = this.ctx.createGain();
+        this.masterGain.gain.value = Math.max(0, Math.min(1, this.volume)) * 0.22;
+        this.masterGain.connect(this.ctx.destination);
+      }
+      if (this.ctx.state === 'suspended') {
+        void this.ctx.resume();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public playChapterChime(volumeLevel = 0.25): void {
+    if (!this.ensureContext() || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const notes = [392.0, 523.25];
+    notes.forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+      gain.gain.setValueAtTime(0.0001, now + idx * 0.14);
+      gain.gain.linearRampToValueAtTime(Math.max(0.03, volumeLevel * 0.14), now + idx * 0.14 + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.14 + 0.9);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now + idx * 0.14);
+      osc.stop(now + idx * 0.14 + 0.95);
+    });
+  }
+
+  public playMagicSparkle(volumeLevel = 0.25): void {
+    if (!this.ensureContext() || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const notes = [523.25, 659.25, 783.99];
+    notes.forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.09);
+      gain.gain.setValueAtTime(0.0001, now + idx * 0.09);
+      gain.gain.linearRampToValueAtTime(Math.max(0.025, volumeLevel * 0.1), now + idx * 0.09 + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.09 + 0.65);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now + idx * 0.09);
+      osc.stop(now + idx * 0.09 + 0.7);
+    });
+  }
+
   private playNextNote(): void {
     if (!this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;

@@ -10,6 +10,7 @@ import {
   Square,
   Volume2,
   VolumeX,
+  Wand2,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getLanguageMeta } from '../constants/seo';
@@ -22,6 +23,14 @@ import type {
   VoiceSettings,
 } from '../types/story';
 import { AmbientLullabyEngine } from '../utils/ambientAudio';
+import {
+  buildChapterSegments,
+  type EmotionCueKind,
+  type ExpressiveSegment,
+  isNaturalVoice,
+  rankVoices,
+  splitStorySentences,
+} from '../utils/expressiveSpeech';
 
 interface StoryReaderStageProps {
   story: GeneratedStory;
@@ -57,6 +66,8 @@ export function StoryReaderStage({
   const [speechSupported, setSpeechSupported] = useState<boolean>(false);
   const [playbackState, setPlaybackState] = useState<SpeechPlaybackState>('idle');
   const [activeChapterIdx, setActiveChapterIdx] = useState<number>(0);
+  const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
+  const [activeEmotionCue, setActiveEmotionCue] = useState<EmotionCueKind | null>(null);
 
   // Sleep timer in seconds
   const [sleepMinutes, setSleepMinutes] = useState<number>(0);
@@ -67,9 +78,9 @@ export function StoryReaderStage({
   const [selectedQuizIdx, setSelectedQuizIdx] = useState<number | null>(null);
 
   const sessionTokenRef = useRef<number>(0);
+  const pauseTimerRef = useRef<number | null>(null);
   const ambientRef = useRef<AmbientLullabyEngine | null>(null);
 
-  // Reset quiz selection when story changes substantially
   useEffect(() => {
     setSelectedQuizIdx(null);
   }, [story.id, lang]);
@@ -94,27 +105,26 @@ export function StoryReaderStage({
     };
   }, []);
 
-  // Sort voices: matching current language first, then pleasant/natural names
-  const sortedVoices = useMemo(() => {
-    const prefix = lang.toLowerCase();
-    return [...voices].sort((a, b) => {
-      const aMatch = a.lang.toLowerCase().startsWith(prefix) ? 1 : 0;
-      const bMatch = b.lang.toLowerCase().startsWith(prefix) ? 1 : 0;
-      if (aMatch !== bMatch) return bMatch - aMatch;
-      const aNat = /natural|google|samantha|monica|lucia|amelie|anna|neural/i.test(a.name) ? 1 : 0;
-      const bNat = /natural|google|samantha|monica|lucia|amelie|anna|neural/i.test(b.name) ? 1 : 0;
-      if (aNat !== bNat) return bNat - aNat;
-      return a.name.localeCompare(b.name);
-    });
-  }, [voices, lang]);
+  // Rank voices prioritizing natural/neural voices matching the current language
+  const sortedVoices = useMemo(() => rankVoices(voices, lang), [voices, lang]);
+
+  const clearPendingPause = useCallback(() => {
+    if (pauseTimerRef.current !== null) {
+      window.clearTimeout(pauseTimerRef.current);
+      pauseTimerRef.current = null;
+    }
+  }, []);
 
   const stopSpeech = useCallback(() => {
     sessionTokenRef.current += 1;
+    clearPendingPause();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
     setPlaybackState('idle');
-  }, []);
+    setActiveSegmentId(null);
+    setActiveEmotionCue(null);
+  }, [clearPendingPause]);
 
   const speakFromChapter = useCallback(
     (startIndex: number) => {
@@ -123,74 +133,117 @@ export function StoryReaderStage({
 
       sessionTokenRef.current += 1;
       const myToken = sessionTokenRef.current;
+      clearPendingPause();
 
       window.speechSynthesis.cancel();
       setSleepFinished(false);
       setActiveChapterIdx(clamped);
       setPlaybackState('playing');
 
-      const speakChapter = (idx: number) => {
+      // Resolve selected voice or best ranked voice for the active language
+      const langMeta = getLanguageMeta(lang);
+      const selectedVoice = voiceSettings.voiceURI
+        ? voices.find((v) => v.voiceURI === voiceSettings.voiceURI)
+        : sortedVoices[0];
+
+      // Build queue of expressive prosody segments across remaining chapters
+      const queue: Array<{ chapterIdx: number; segment: ExpressiveSegment }> = [];
+      for (let cIdx = clamped; cIdx < story.chapters.length; cIdx += 1) {
+        const ch = story.chapters[cIdx];
+        const segs = buildChapterSegments({
+          chapterPrefix: t.reader.chapterPrefix,
+          chapterIndex: ch.index,
+          totalChapters: story.chapters.length,
+          chapterTitle: ch.title,
+          chapterText: ch.text,
+          tone: input.tone,
+          baseRate: voiceSettings.rate,
+          basePitch: voiceSettings.pitch,
+          expressiveMode: voiceSettings.expressiveMode,
+        });
+        segs.forEach((segment) => queue.push({ chapterIdx: cIdx, segment }));
+      }
+
+      const speakQueueAt = (qIdx: number) => {
         if (sessionTokenRef.current !== myToken) return;
-        if (idx >= story.chapters.length) {
+        if (qIdx >= queue.length) {
           setPlaybackState('idle');
+          setActiveSegmentId(null);
+          setActiveEmotionCue(null);
           return;
         }
 
-        setActiveChapterIdx(idx);
-        const chapter = story.chapters[idx];
-        const prefix =
-          lang === 'zh' || lang === 'ja'
-            ? `${t.reader.chapterPrefix}${chapter.index}`
-            : `${t.reader.chapterPrefix} ${chapter.index}`;
-        const utterance = new SpeechSynthesisUtterance(
-          `${prefix}: ${chapter.title}. ${chapter.text}`,
-        );
+        const { chapterIdx, segment } = queue[qIdx];
+        setActiveChapterIdx(chapterIdx);
+        setActiveSegmentId(segment.id);
+        setActiveEmotionCue(segment.kind);
 
-        const langMeta = getLanguageMeta(lang);
-        utterance.lang = langMeta.bcp47;
-        utterance.rate = voiceSettings.rate;
-        utterance.pitch = voiceSettings.pitch;
-
-        if (voiceSettings.voiceURI) {
-          const picked = voices.find((v) => v.voiceURI === voiceSettings.voiceURI);
-          if (picked) {
-            utterance.voice = picked;
-            utterance.lang = picked.lang;
+        if (voiceSettings.storyChimes && ambientRef.current) {
+          if (segment.chime === 'chapter') {
+            ambientRef.current.playChapterChime(voiceSettings.ambientVolume);
+          } else if (segment.chime === 'sparkle' && voiceSettings.expressiveMode) {
+            ambientRef.current.playMagicSparkle(voiceSettings.ambientVolume);
           }
-        } else if (sortedVoices.length > 0 && sortedVoices[0].lang.toLowerCase().startsWith(lang)) {
-          utterance.voice = sortedVoices[0];
-          utterance.lang = sortedVoices[0].lang;
+        }
+
+        const utterance = new SpeechSynthesisUtterance(segment.text);
+        utterance.lang = langMeta.bcp47;
+        utterance.rate = segment.rate;
+        utterance.pitch = segment.pitch;
+
+        if (selectedVoice && (voiceSettings.voiceURI || selectedVoice.lang.toLowerCase().startsWith(lang))) {
+          utterance.voice = selectedVoice;
+          utterance.lang = selectedVoice.lang;
         }
 
         utterance.onend = () => {
           if (sessionTokenRef.current !== myToken) return;
-          speakChapter(idx + 1);
+          pauseTimerRef.current = window.setTimeout(() => {
+            speakQueueAt(qIdx + 1);
+          }, segment.pauseAfterMs);
         };
 
         utterance.onerror = () => {
           if (sessionTokenRef.current !== myToken) return;
           setPlaybackState('idle');
+          setActiveSegmentId(null);
+          setActiveEmotionCue(null);
         };
 
         window.speechSynthesis.speak(utterance);
       };
 
-      speakChapter(clamped);
+      speakQueueAt(0);
     },
-    [story.chapters, lang, t.reader.chapterPrefix, voiceSettings.rate, voiceSettings.pitch, voiceSettings.voiceURI, voices, sortedVoices],
+    [
+      story.chapters,
+      clearPendingPause,
+      lang,
+      voiceSettings.voiceURI,
+      voiceSettings.rate,
+      voiceSettings.pitch,
+      voiceSettings.expressiveMode,
+      voiceSettings.storyChimes,
+      voiceSettings.ambientVolume,
+      voices,
+      sortedVoices,
+      t.reader.chapterPrefix,
+      input.tone,
+    ],
   );
 
-  // Stop speech cleanly if language or component unmounts
+  // Stop speech cleanly on unmount
   useEffect(() => {
     return () => {
       sessionTokenRef.current += 1;
+      clearPendingPause();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
       ambientRef.current?.dispose();
       ambientRef.current = null;
     };
-  }, []);
+  }, [clearPendingPause]);
 
   // Manage ambient Web Audio lullaby engine
   useEffect(() => {
@@ -227,6 +280,7 @@ export function StoryReaderStage({
   const handleTogglePlayPause = () => {
     if (!speechSupported) return;
     if (playbackState === 'playing') {
+      clearPendingPause();
       window.speechSynthesis.pause();
       setPlaybackState('paused');
     } else if (playbackState === 'paused') {
@@ -257,28 +311,35 @@ export function StoryReaderStage({
       aria-labelledby="story-title-heading"
       className="space-y-5"
     >
-      {/* Pleasant Voice Narrator & Sleep Timer Control Bar */}
+      {/* Pleasant Expressive Voice Narrator & Sleep Timer Control Bar */}
       <div className="no-print bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
           <div className="flex items-center gap-2">
             <Volume2 className="w-5 h-5 text-[#1E40AF] shrink-0" aria-hidden="true" />
             <h2 className="text-base font-semibold text-slate-900">{t.narrator.heading}</h2>
           </div>
-          <span
-            className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
-              playbackState === 'playing'
-                ? 'text-[#059669]'
+          <div className="flex items-center gap-2 text-xs font-semibold">
+            {playbackState === 'playing' && activeEmotionCue && (
+              <span className="text-[#1E40AF]">
+                {t.narrator.emotionCueLabels[activeEmotionCue]} ·
+              </span>
+            )}
+            <span
+              className={
+                playbackState === 'playing'
+                  ? 'text-[#059669]'
+                  : playbackState === 'paused'
+                    ? 'text-[#D97706]'
+                    : 'text-slate-500'
+              }
+            >
+              {playbackState === 'playing'
+                ? t.narrator.narratingStatus
                 : playbackState === 'paused'
-                  ? 'text-[#D97706]'
-                  : 'text-slate-500'
-            }`}
-          >
-            {playbackState === 'playing'
-              ? t.narrator.narratingStatus
-              : playbackState === 'paused'
-                ? t.narrator.pausedStatus
-                : t.narrator.readyStatus}
-          </span>
+                  ? t.narrator.pausedStatus
+                  : t.narrator.readyStatus}
+            </span>
+          </div>
         </div>
 
         {(!speechSupported || voices.length === 0) && (
@@ -287,61 +348,103 @@ export function StoryReaderStage({
           </p>
         )}
 
-        {/* Playback Controls Row */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={!speechSupported}
-            onClick={handleTogglePlayPause}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg text-white bg-[#1E40AF] hover:bg-indigo-900 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
-          >
-            {playbackState === 'playing' ? (
-              <>
-                <Pause className="w-4 h-4" aria-hidden="true" />
-                <span>{t.narrator.pauseBtn}</span>
-              </>
-            ) : playbackState === 'paused' ? (
-              <>
-                <Play className="w-4 h-4" aria-hidden="true" />
-                <span>{t.narrator.resumeBtn}</span>
-              </>
-            ) : (
-              <>
-                <Play className="w-4 h-4" aria-hidden="true" />
-                <span>{t.narrator.playBtn}</span>
-              </>
-            )}
-          </button>
+        {/* Playback Controls + Expressive Mode & Story Chimes */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!speechSupported}
+              onClick={handleTogglePlayPause}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg text-white bg-[#1E40AF] hover:bg-indigo-900 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
+            >
+              {playbackState === 'playing' ? (
+                <>
+                  <Pause className="w-4 h-4" aria-hidden="true" />
+                  <span>{t.narrator.pauseBtn}</span>
+                </>
+              ) : playbackState === 'paused' ? (
+                <>
+                  <Play className="w-4 h-4" aria-hidden="true" />
+                  <span>{t.narrator.resumeBtn}</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-4 h-4" aria-hidden="true" />
+                  <span>{t.narrator.playBtn}</span>
+                </>
+              )}
+            </button>
 
-          <button
-            type="button"
-            disabled={playbackState === 'idle'}
-            onClick={stopSpeech}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
-          >
-            <Square className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{t.narrator.stopBtn}</span>
-          </button>
+            <button
+              type="button"
+              disabled={playbackState === 'idle'}
+              onClick={stopSpeech}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{t.narrator.stopBtn}</span>
+            </button>
 
-          <button
-            type="button"
-            disabled={activeChapterIdx === 0}
-            onClick={() => handleStepChapter(-1)}
-            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
-          >
-            <ChevronLeft className="w-4 h-4" aria-hidden="true" />
-            <span>{t.narrator.prevChapterBtn}</span>
-          </button>
+            <button
+              type="button"
+              disabled={activeChapterIdx === 0}
+              onClick={() => handleStepChapter(-1)}
+              className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
+            >
+              <ChevronLeft className="w-4 h-4" aria-hidden="true" />
+              <span>{t.narrator.prevChapterBtn}</span>
+            </button>
 
-          <button
-            type="button"
-            disabled={activeChapterIdx >= story.chapters.length - 1}
-            onClick={() => handleStepChapter(1)}
-            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
-          >
-            <span>{t.narrator.nextChapterBtn}</span>
-            <ChevronRight className="w-4 h-4" aria-hidden="true" />
-          </button>
+            <button
+              type="button"
+              disabled={activeChapterIdx >= story.chapters.length - 1}
+              onClick={() => handleStepChapter(1)}
+              className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
+            >
+              <span>{t.narrator.nextChapterBtn}</span>
+              <ChevronRight className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                onVoiceSettingsChange({
+                  ...voiceSettings,
+                  expressiveMode: !voiceSettings.expressiveMode,
+                })
+              }
+              aria-pressed={voiceSettings.expressiveMode}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 min-h-[38px] cursor-pointer ${
+                voiceSettings.expressiveMode
+                  ? 'bg-indigo-50 border-[#1E40AF] text-[#1E40AF]'
+                  : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{t.narrator.expressiveModeLabel}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onVoiceSettingsChange({
+                  ...voiceSettings,
+                  storyChimes: !voiceSettings.storyChimes,
+                })
+              }
+              aria-pressed={voiceSettings.storyChimes}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 min-h-[38px] cursor-pointer ${
+                voiceSettings.storyChimes
+                  ? 'bg-amber-50 border-[#D97706] text-[#D97706]'
+                  : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{t.narrator.soundCuesLabel}</span>
+            </button>
+          </div>
         </div>
 
         {/* Voice, Rate & Pitch Controls */}
@@ -361,6 +464,7 @@ export function StoryReaderStage({
               <option value="">{t.narrator.defaultVoiceOption}</option>
               {sortedVoices.map((v) => (
                 <option key={v.voiceURI} value={v.voiceURI}>
+                  {isNaturalVoice(v) ? `★ [${t.narrator.naturalVoiceLabel}] ` : ''}
                   {v.name} ({v.lang})
                 </option>
               ))}
@@ -531,21 +635,20 @@ export function StoryReaderStage({
           )}
         </header>
 
-        {/* Chapters */}
+        {/* Chapters with Sentence-Level Highlighting */}
         <div className="space-y-6">
           {story.chapters.map((chapter, idx) => {
             const isSpeakingThis = playbackState !== 'idle' && activeChapterIdx === idx;
-            const chapterLabel =
-              lang === 'zh' || lang === 'ja'
-                ? `${t.reader.chapterPrefix} ${chapter.index}`
-                : `${t.reader.chapterPrefix} ${chapter.index}`;
+            const chapterLabel = `${t.reader.chapterPrefix} ${chapter.index}`;
+            const sentences = splitStorySentences(chapter.text);
+            const titleId = `ch-${chapter.index}-title`;
 
             return (
               <div
                 key={chapter.index}
                 className={`print-chapter rounded-xl p-4 sm:p-5 transition-colors border ${
                   isSpeakingThis
-                    ? 'bg-emerald-50/50 border-[#059669]'
+                    ? 'bg-emerald-50/40 border-[#059669]'
                     : 'bg-slate-50/40 border-slate-100'
                 }`}
               >
@@ -558,7 +661,13 @@ export function StoryReaderStage({
                     <span className="text-xs font-semibold text-slate-500 tabular-nums">
                       {chapterLabel}
                     </span>
-                    <h3 className="font-story text-lg font-semibold text-slate-900 group-hover:text-[#1E40AF] transition-colors">
+                    <h3
+                      className={`font-story text-lg font-semibold transition-colors ${
+                        activeSegmentId === titleId
+                          ? 'text-[#059669] underline decoration-2 underline-offset-4'
+                          : 'text-slate-900 group-hover:text-[#1E40AF]'
+                      }`}
+                    >
                       {chapter.title}
                     </h3>
                   </button>
@@ -570,7 +679,22 @@ export function StoryReaderStage({
                 </div>
 
                 <p className="font-story text-base sm:text-[17px] leading-[1.75] text-slate-800 max-w-[70ch]">
-                  {chapter.text}
+                  {sentences.map((sentence, sIdx) => {
+                    const segId = `ch-${chapter.index}-s-${sIdx}`;
+                    const isSentenceActive = activeSegmentId === segId;
+                    return (
+                      <span
+                        key={segId}
+                        className={
+                          isSentenceActive
+                            ? 'bg-emerald-100/80 text-slate-950 rounded px-1 -mx-0.5 transition-colors'
+                            : 'transition-colors'
+                        }
+                      >
+                        {sentence}{' '}
+                      </span>
+                    );
+                  })}
                 </p>
 
                 {/* Interactive Twist Checkpoint inside Chapter 3 */}

@@ -86,4 +86,6 @@ export interface VoiceSettings {
   pitch: number;
   ambientEnabled: boolean;
   ambientVolume: number;
+  expressiveMode: boolean;
+  storyChimes: boolean;
 }
