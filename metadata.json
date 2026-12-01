@@ -1,0 +1,6 @@
+{
+  "name": "CuentoCue",
+  "description": "Personalized kids storyteller with custom characters, pleasant voice narration, sleep timer, interactive twists, and printable storybook.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
